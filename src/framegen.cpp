@@ -28,6 +28,8 @@
 #include <dxgi1_6.h>
 #include <intrin.h>
 
+#include <ctime>
+
 #include "common.hpp"
 
 #include <sl.h>
@@ -49,6 +51,25 @@
 #include "fsrfg.hpp"
 #include "ui_alpha_cs.h"  // kUiAlphaCs: ui_alpha.hlsl compiled by build.ps1
 #include "version.h"
+
+namespace rdx {  // rdx_hooks.cpp: the game's swapchain creation (see HookFactory)
+void SetSwapchainCreators(HRESULT(STDMETHODCALLTYPE* create)(IDXGIFactory*, IUnknown*, DXGI_SWAP_CHAIN_DESC*, IDXGISwapChain**),
+                          HRESULT(STDMETHODCALLTYPE* createForHwnd)(IDXGIFactory2*, IUnknown*, HWND, const DXGI_SWAP_CHAIN_DESC1*,
+                                                                    const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*, IDXGIOutput*, IDXGISwapChain1**),
+                          HRESULT(STDMETHODCALLTYPE** origCreate)(IDXGIFactory*, IUnknown*, DXGI_SWAP_CHAIN_DESC*, IDXGISwapChain**),
+                          HRESULT(STDMETHODCALLTYPE** origCreateForHwnd)(IDXGIFactory2*, IUnknown*, HWND, const DXGI_SWAP_CHAIN_DESC1*,
+                                                                         const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*, IDXGIOutput*,
+                                                                         IDXGISwapChain1**));
+}
+
+// NGX's core is one per process, shared by DLSS (dlss.cpp) and Streamline's frame generation, and
+// it must see the same kind of D3D12 objects from both: with ReShade installed, Streamline may get
+// ReShade's device (through the swapchain's queue), and NGX then mixed it with D3D12's own objects
+// handed to DLSS (RE3 with frame generation: crash creating Ray Reconstruction). dlss.cpp unwraps
+// ReShade's objects for NGX only when Streamline isn't running or runs on D3D12's own device.
+bool rdx_IsD3D12Own(void* obj);  // rdx_api.cpp
+static std::atomic<int> s_slDeviceOwn{-1};  // -1: Streamline not started; 1: D3D12's own device; 0: a wrapper
+bool rd_NgxGetsD3D12Own() { return s_slDeviceOwn.load() != 0; }
 
 using namespace reshade::api;
 
@@ -201,6 +222,7 @@ constexpr D3D12_RESOURCE_STATES kDepthReadState =
     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
 
 void ReleaseDepthCopies() {
+    fsrfg::ForgetInputs();  // FSR frame generation's last inputs point at these
     for (ID3D12Resource*& r : g_depthCopy)
         if (r) r->Release(), r = nullptr;
     g_depthDesc = {};
@@ -476,6 +498,7 @@ void BeforePresentFsr() {
 
 void LatencyTick();  // latency measurement, below
 bool RefFrames();  // below
+double TakeInputLead();  // below: average time from the game's input read to the render thread's frame start
 
 void BeforePresent() {
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
@@ -578,11 +601,17 @@ void LatencyTick() {
     }
     const double frameMs = TicksMs(g_frameTicks, g_latFrames - 1);
     const double gameWait = TicksMs(g_gameSleepTicks.exchange(0), g_latFrames);
+    // With the wait on the render thread, Reflex's report starts at the render thread's frame start:
+    // the game thread read that frame's input earlier (about a frame in RE4), so that lead is added.
+    const double lead = TakeInputLead();
+    const bool addLead = !g_gameReflexOn && lead > 0;
+    char split[96] = "";
+    if (addLead) snprintf(split, sizeof(split), " = input read %.1f ms before the frame start + %.1f", lead, simToGpu.Ms());
     Log("latency: %.0f fps (%.2f ms), Reflex %s waits %.2f ms/frame on the %s thread (frame starts from %s), input -> "
-        "GPU done %.1f ms (GPU %.1f ms), frame generation %s, scope view in %llu of %u frames",
+        "GPU done %.1f ms%s (GPU %.1f ms), frame generation %s, scope view in %llu of %u frames",
         frameMs > 0 ? 1000.0 / frameMs : 0.0, frameMs, kReflexNames[g_set.reflex], g_gameReflexOn ? gameWait : TicksMs(g_sleepTicks, g_latFrames),
         g_gameReflexOn ? "game" : "render", RefFrames() ? "REFramework's input update" : g_gameReflexOn ? "the controller poll" : "the render thread",
-        simToGpu.Ms(), gpu.Ms(), kModeNames[g_appliedMode >= 0 ? g_appliedMode : kOff],
+        simToGpu.Ms() + (addLead ? lead : 0.0), split, gpu.Ms(), kModeNames[g_appliedMode >= 0 ? g_appliedMode : kOff],
         static_cast<unsigned long long>(g_scopedFrames), g_latFrames);
     (void)renderToGpu, (void)submit, (void)present, (void)queue, (void)inputToGpu, (void)reports, (void)gpuFrame, (void)gpuActive;
     g_latFrames = 0, g_sleepTicks = 0, g_frameTicks = 0, g_scopedFrames = 0;
@@ -593,7 +622,7 @@ void LatencyTick() {
 // Measured 2026-11-25 (RE4DLSS 1.4.6): the game reads input on its game thread right after the
 // render thread starts the previous frame, so with Reflex's wait on the render thread the wait sat
 // between reading a frame's input and drawing it. The wait now happens on the game thread at the
-// start of its frame, right before the engine's input update: the RE4DLSS_Reflex plugin for
+// start of its frame, right before the engine's input update: REFramework (RE4DLSS is its plugin) for
 // REFramework calls RE4DLSS_GameFrameStart there (every input device); without it, the
 // controller poll (re4.exe imports XInputGetState by ordinal: XINPUT1_4 #2, once a game frame)
 // stands in; without either, the render thread waits as before. Tested: input -> GPU done about
@@ -708,6 +737,15 @@ void InstallInputProbe() {
 // The add-on is unloading: the imports point back at the originals.
 void RemoveInputProbe() {
     if (g_origXInputGetState) PatchImport("XINPUT1_4.dll", nullptr, 2, reinterpret_cast<void*>(g_origXInputGetState), nullptr);
+}
+
+// The average of (render thread frame start - the game's last input read before it) since the last
+// call (the latency line), then reset.
+double TakeInputLead() {
+    const double lead = g_probeFramesWithPoll ? g_probeLeadMs / g_probeFramesWithPoll : 0.0;
+    g_probeFrames = g_probeFramesWithPoll = g_probePolls = 0;
+    g_probeLeadMs = 0;
+    return lead;
 }
 
 // At each frame start on the render thread (after Reflex's wait): the polls since the last one.
@@ -1168,23 +1206,11 @@ HRESULT STDMETHODCALLTYPE HookCreateForHwnd(IDXGIFactory2* f, IUnknown* dev, HWN
     return hr;
 }
 
-// Hooks the system DXGI factory's vtable (shared by every factory, ReShade's hooks included).
-bool HookFactory(std::string& error) {
-    wchar_t sys[MAX_PATH] = {};
-    GetSystemDirectoryW(sys, MAX_PATH);
-    HMODULE dxgi = LoadLibraryW((std::wstring(sys) + L"\\dxgi.dll").c_str());
-    using CreateFactory2 = HRESULT(WINAPI*)(UINT, REFIID, void**);
-    auto create = dxgi ? reinterpret_cast<CreateFactory2>(GetProcAddress(dxgi, "CreateDXGIFactory2")) : nullptr;
-    IDXGIFactory2* factory = nullptr;
-    if (!create || FAILED(create(0, IID_PPV_ARGS(&factory)))) {
-        error = "couldn't create a DXGI factory";
-        return false;
-    }
-    const bool ok = Patch(factory, 10, reinterpret_cast<void*>(&HookCreateSwapChain), reinterpret_cast<void**>(&g_createSwapChain)) &&
-                    Patch(factory, 15, reinterpret_cast<void*>(&HookCreateForHwnd), reinterpret_cast<void**>(&g_createForHwnd));
-    factory->Release();
-    if (!ok) error = "couldn't hook swapchain creation";
-    return ok;
+// 2.0: the system DXGI factory's swapchain creation is hooked by the rdx layer (rdx_hooks.cpp);
+// it hands the game's swapchain creation to these (g_create* get the unhooked creation).
+bool HookFactory(std::string&) {
+    rdx::SetSwapchainCreators(&HookCreateSwapChain, &HookCreateForHwnd, &g_createSwapChain, &g_createForHwnd);
+    return true;
 }
 
 // ---------------------------------------------------------------- Streamline
@@ -1278,6 +1304,9 @@ bool InitStreamline(ID3D12Device* device, std::string& error) {
         error = "slSetD3DDevice failed (" + std::to_string(static_cast<int>(r)) + ")";
         return false;
     }
+    s_slDeviceOwn = rdx_IsD3D12Own(device) ? 1 : 0;
+    Log("frame generation: Streamline's device is %s (DLSS hands NGX the same kind)",
+        s_slDeviceOwn.load() ? "D3D12's own" : "a wrapper (ReShade's)");
     LUID luid = device->GetAdapterLuid();
     sl::AdapterInfo adapter{};
     adapter.deviceLUID = reinterpret_cast<uint8_t*>(&luid);
@@ -1816,9 +1845,44 @@ void OnExecute(command_queue*, command_list* cl) {
     }
 }
 
+// REFramework builds from before 2025-03-08 (the stable release v1.5.9.1 of 2025-03-05 and older) keep
+// render targets for only three back buffers and index them with the swapchain's current one; frame
+// generation's swapchain has six, so REFramework's own present hook reads past its array and the game
+// ends ("Fatal D3D error (7)"). Fixed in REFramework 63f3b85c / 7e3df90f (2025-03-06/07), in nightly
+// builds only. Such a build (link date before 2025-03-08 and its Dear ImGui older than 1.91, read from
+// its cimgui export) keeps frame generation off.
+bool g_refwOld = false;
+char g_refwDesc[96] = "";
+
+void CheckRefwForFrameGen() {
+    HMODULE m = GetModuleHandleW(L"dinput8.dll");
+    using GetVersionFn = const char* (*)();
+    auto getVersion = m ? reinterpret_cast<GetVersionFn>(GetProcAddress(m, "igGetVersion")) : nullptr;
+    if (!getVersion) return;  // not REFramework's dinput8.dll
+    auto* base = reinterpret_cast<const uint8_t*>(m);
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + reinterpret_cast<const IMAGE_DOS_HEADER*>(base)->e_lfanew);
+    const DWORD stamp = nt->FileHeader.TimeDateStamp;
+    const char* imgui = getVersion();
+    int major = 0, minor = 0;
+    if (imgui) sscanf_s(imgui, "%d.%d", &major, &minor);
+    const bool oldImgui = major == 1 && minor < 91;
+    const bool oldBuild = stamp != 0 && stamp < 0x67CB8780u;  // 2025-03-08 00:00 UTC
+    g_refwOld = oldImgui && oldBuild;
+    const time_t t = stamp;
+    tm utc = {};
+    char date[16] = "?";
+    if (stamp && !gmtime_s(&utc, &t)) strftime(date, sizeof(date), "%Y-%m-%d", &utc);
+    snprintf(g_refwDesc, sizeof(g_refwDesc), "built %s, Dear ImGui %s", date, imgui ? imgui : "?");
+    Log("REFramework: %s%s", g_refwDesc,
+        g_refwOld ? ": too old for frame generation (its present hook crashes with it; fixed in nightly builds), "
+                    "frame generation stays off"
+                  : "");
+}
+
 }  // namespace
 
 void RegisterFrameGen() {
+    CheckRefwForFrameGen();
     if (!reshade::get_config_value(nullptr, RD_PRODUCT, "FrameGenMode", g_set.mode)) {
         bool old = false;  // 0.3.x: an on/off switch
         reshade::get_config_value(nullptr, RD_PRODUCT, "FrameGeneration", old);
@@ -1835,7 +1899,7 @@ void RegisterFrameGen() {
     reshade::get_config_value(nullptr, RD_PRODUCT, "ReflexAtInput", g_set.reflexAtInput);
     if (g_set.reflex < 0 || g_set.reflex > 1) g_set.reflex = 0;
     g_activeTech = g_set.tech;  // until the next launch
-    g_set.enabled = g_set.mode != kOff && kTsrMapped;  // needs the upscaler, which needs TSR mapped
+    g_set.enabled = g_set.mode != kOff && kTsrMapped && !g_refwOld;  // needs the upscaler, which needs TSR mapped
     if (g_set.enabled) Log("frame generation: %s, %s", kTechNames[g_activeTech], kModeNames[EffectiveMode(g_set.mode)]);
     reshade::register_event<reshade::addon_event::init_device>(&OnInitDevice);
     reshade::register_event<reshade::addon_event::destroy_device>(&OnDestroyDevice);
@@ -1873,10 +1937,18 @@ void DrawFrameGenSettings() {
     // 4x / Dynamic (FrameGenTech 0, FrameGenMode 1-4), FSR 2x (FrameGenTech 1, FrameGenMode 1).
     static const char* const kChoices[] = {"Off", "DLSS 2x", "DLSS 3x", "DLSS 4x", "DLSS Dynamic", "FSR 2x"};
     int choice = g_set.mode == kOff ? 0 : g_set.tech == kTechFsr ? 5 : g_set.mode;
-    ImGui::BeginDisabled(!kTsrMapped);
+    if (g_refwOld) choice = 0;
+    ImGui::BeginDisabled(!kTsrMapped || g_refwOld);
     ImGui::SetNextItemWidth(ControlWidth());
     const bool picked = ImGui::Combo("Frame generation##framegen", &choice, kChoices, 6);
     ImGui::EndDisabled();
+    if (g_refwOld) {
+        ImGui::TextColored(kWarn, "Frame generation needs a newer REFramework.");
+        ImGui::TextColored(kWarn, "The one installed (%s) is the stable release v1.5.9.1", g_refwDesc);
+        ImGui::TextColored(kWarn, "or older: with frame generation it crashes the game.");
+        ImGui::TextColored(kWarn, "Install the REFramework that comes with " RD_PRODUCT " (dinput8.dll)");
+        ImGui::TextColored(kWarn, "or a current nightly build, then restart the game.");
+    }
     if (picked) {
         if (choice == 5) g_set.tech = kTechFsr, g_set.mode = k2x;
         else if (choice > 0) g_set.tech = kTechDlss, g_set.mode = choice;
@@ -1944,7 +2016,7 @@ void DrawFrameGenAdvanced() {
         Log("settings: Reflex wait before input %s", g_set.reflexAtInput ? "on" : "off");
     }
     Help("With DLSS frame generation (on by default): Reflex's wait happens on the game's own thread right before it "
-         "reads input (keyboard and mouse, controllers), through the RE4DLSS_Reflex plugin for REFramework, instead of on "
+         "reads input (keyboard and mouse, controllers), through REFramework (RE4DLSS is its plugin), instead of on "
          "the render thread after the game has already read the frame's input. In testing it cut the time from input to "
          "the finished frame by about 14 ms. Off: the wait on the render thread, as before 1.4.6. Switches right away.");
 }
@@ -1952,6 +2024,8 @@ void DrawFrameGenAdvanced() {
 std::string FrameGenHeadline(bool* warn) {
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
     *warn = false;
+    if (g_refwOld && g_set.mode != kOff)
+        return (*warn = true), "Frame generation: off, REFramework too old for it (see Settings)";
     if (!g_set.enabled) return "Frame generation: off";
     if (!g_ready) {
         *warn = true;
@@ -1995,13 +2069,13 @@ void DrawFrameGenStatus() {
 }
 
 
-// Called by RE4DLSS_Reflex.dll (REFramework plugin) on the game thread around the engine's input
+// Called by RE4DLSS's REFramework plugin entry (refplugin.cpp) on the game thread around the engine's input
 // update: the game's frame starts, and its input has been read.
 extern "C" __declspec(dllexport) void RE4DLSS_GameFrameStart() {
     g_refFrameAt = Now();
     if (!g_refLogged) {
         g_refLogged = true;
-        Log("Reflex at input: frame start from REFramework's input update (RE4DLSS_Reflex plugin), thread %lu",
+        Log("Reflex at input: frame start from REFramework's input update, thread %lu",
             static_cast<unsigned long>(GetCurrentThreadId()));
     }
     g_refToken = GameFrameStart();

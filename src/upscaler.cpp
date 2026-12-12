@@ -43,7 +43,7 @@
 #include <vector>
 #include <algorithm>
 
-#include "../third_party/reshade/utils/descriptor_tracking.hpp"
+#include <descriptor_tracking.hpp>  // rdx's (src/rdx)
 #include "dlss.hpp"
 #include "fsr.hpp"
 #include "guide_cs.h"       // kGuideCs: guide.hlsl (Ray Reconstruction guides from the G-buffer)
@@ -694,7 +694,7 @@ struct RtState {
 void RtSceneFromSearch(const float* f) {
     const uint64_t frame = g_presents.load();
     const uint64_t pt = g_ptFrame.load();
-    if (pt == UINT64_MAX || pt + 30 < frame) return;
+    if (!g_set.enabled || !g_set.rr || pt == UINT64_MAX || pt + 30 < frame) return;
     std::lock_guard<std::mutex> lock(g_rtMutex);
     if (g_rt.sceneFrame == frame) return;
     memcpy(g_rt.scene, f, sizeof(g_rt.scene));
@@ -833,49 +833,55 @@ bool RtCopy(command_list* cl, resource src, resource dst) {
     return true;
 }
 
-// REFramework's path tracing (Graphics > Ray Tracing Tweaks: Pure / Hybrid Path Tracing, the engine's
-// via.render.ExperimentalRayTrace modes) replaces the ray tracing chain above with one inline ray
-// query compute pass at render size, one shader per bounce count and samples per pixel (no DXR). In
-// RE2 (RE2DLSS, feat/rr-path-tracing): t0 depth, t9 BaseColorMetallic (rgba8 sRGB), t10
-// NormalXNormalYRoughnessMisc (rgb10a2), u0 the scene colour it writes (r11g11b10f), which the TAA
-// then reads. It isn't denoised, and rayTracingUpscale (where Ray Reconstruction found its G-buffer
-// and camera) doesn't run. Recognised by those bindings, each shader checked once so every variant
-// is found; the G-buffer registers are searched (t0..t15) rather than assumed, in case RE4's differ.
+// Path tracing replaces rayTracingUpscale. RE4 has used t10/t9 for base colour and normal;
+// search by format for other variants. Cache register numbers, never rdx resource handles.
 struct PtPass {
-    bool pt = false;
-    uint32_t base = 0, normal = 0;
+    int base = -1, normal = -1;
 };
-std::map<uint32_t, PtPass> g_ptShaders;  // shader id -> verdict; g_rtMutex
+std::map<uint32_t, PtPass> g_ptShaders;  // g_rtMutex
 
-const PtPass* RtPathTracePass(device* dev, ListState& s, uint32_t id) {
+bool RtPathTracePass(device* dev, ListState& s, uint32_t id, resource& base, resource& normal) {
+    if (!id) return false;  // unknown pipeline
     const auto it = g_ptShaders.find(id);
-    if (it != g_ptShaders.end()) return it->second.pt ? &it->second : nullptr;
+    if (it != g_ptShaders.end() && it->second.base < 0) return false;
     const resource out = ComputeView(dev, s.compute, 0, true);
-    if (!out.handle) return nullptr;  // nothing bound: decide another time
+    if (!out.handle) return false;
     const resource_desc od = dev->get_resource_desc(out);
-    PtPass v;
-    if (od.type == resource_type::texture_2d && od.texture.format == format::r11g11b10_float && od.texture.width >= 640) {
-        int baseReg = -1, normalReg = -1;
-        for (uint32_t reg = 0; reg < 16 && (baseReg < 0 || normalReg < 0); ++reg) {
-            const resource r = ComputeView(dev, s.compute, reg, false);
-            if (!r.handle) continue;
-            const resource_desc d = dev->get_resource_desc(r);
-            if (d.type != resource_type::texture_2d || d.texture.width != od.texture.width || d.texture.height != od.texture.height)
-                continue;
-            const format f = d.texture.format;
-            if (baseReg < 0 && (f == format::r8g8b8a8_unorm_srgb || f == format::r8g8b8a8_unorm || f == format::r8g8b8a8_typeless))
-                baseReg = static_cast<int>(reg);
-            else if (normalReg < 0 && (f == format::r10g10b10a2_unorm || f == format::r10g10b10a2_typeless))
-                normalReg = static_cast<int>(reg);
-        }
-        if (baseReg >= 0 && normalReg >= 0) {
-            v.pt = true, v.base = static_cast<uint32_t>(baseReg), v.normal = static_cast<uint32_t>(normalReg);
-            Log("path tracing pass cs%08x: %ux%u, G-buffer t%u/t%u: Ray Reconstruction denoises it", id, od.texture.width,
-                od.texture.height, v.base, v.normal);
-        }
+    if (od.type != resource_type::texture_2d || od.texture.format != format::r11g11b10_float) {
+        if (it == g_ptShaders.end()) g_ptShaders.emplace(id, PtPass{});
+        return false;
     }
-    const auto ins = g_ptShaders.emplace(id, v).first;
-    return v.pt ? &ins->second : nullptr;
+    // A scope or the first dispatch after a resize must not poison the shader cache.
+    if (od.texture.width < 640 || od.texture.width != g_sceneW.load() || od.texture.height != g_sceneH.load())
+        return false;
+    PtPass v;
+    auto check = [&](int reg) {
+        const resource r = ComputeView(dev, s.compute, reg, false);
+        if (!r.handle) return;
+        const resource_desc d = dev->get_resource_desc(r);
+        if (d.type != resource_type::texture_2d || d.texture.width != od.texture.width || d.texture.height != od.texture.height)
+            return;
+        const format f = d.texture.format;
+        if (v.base < 0 && (f == format::r8g8b8a8_unorm_srgb || f == format::r8g8b8a8_unorm || f == format::r8g8b8a8_typeless)) {
+            v.base = reg;
+            base = r;
+        } else if (v.normal < 0 && (f == format::r10g10b10a2_unorm || f == format::r10g10b10a2_typeless)) {
+            v.normal = reg;
+            normal = r;
+        }
+    };
+    if (it != g_ptShaders.end()) {
+        check(it->second.base);
+        check(it->second.normal);
+    } else {
+        for (int reg = 0; reg < 16 && (v.base < 0 || v.normal < 0); ++reg) check(reg);
+    }
+    if (v.base < 0 || v.normal < 0) return false;
+    if (it == g_ptShaders.end()) {
+        g_ptShaders.emplace(id, v);
+        Log("path tracing pass cs%08x: %ux%u, G-buffer t%d/t%d", id, od.texture.width, od.texture.height, v.base, v.normal);
+    }
+    return true;
 }
 
 // Every compute dispatch: notes the signals and the G-buffer, skips the game's denoise passes, and
@@ -946,15 +952,16 @@ bool RtOnDispatch(command_list* cl, ListState& s, uint32_t id) {
         default: break;
     }
     if (!upscalePass) {
-        if (const PtPass* pt = RtPathTracePass(dev, s, id)) {
+        resource base{}, normal{};
+        if (RtPathTracePass(dev, s, id, base, normal)) {
             // The path traced lighting is the scene colour the TAA reads: Ray Reconstruction denoises it
             // there, with guides from the G-buffer the path tracer reads, and its camera (SceneInfo, b0).
             static bool logged = false;
             if (!logged) logged = true, Log("Ray Reconstruction: the game path traces");
             g_rt.upscaleFrame = frame;
             g_ptFrame = frame;
-            g_rt.base = ComputeView(dev, s.compute, pt->base, false);
-            g_rt.normal = ComputeView(dev, s.compute, pt->normal, false);
+            g_rt.base = base;
+            g_rt.normal = normal;
             // Its b0 is SceneInfo only some of the time in RE4: a read is taken only when it looks
             // right (else the SceneInfo search in OnPushDescriptors gives the camera this frame).
             if (g_rt.sceneFrame != frame) {
@@ -1795,6 +1802,9 @@ const char* QualityName(int q) {
 void UpscalerPresent(swapchain* sc) {
     {
         const resource_desc bd = sc->get_device()->get_resource_desc(sc->get_current_back_buffer());
+        // 2.0.2: a new screen size (resolution change): the largest view seen before it no longer
+        // counts, or the main view at a smaller size kept FSR 2 for 60-120 frames as if a scope's.
+        if (g_backW.load() != bd.texture.width || g_backH.load() != bd.texture.height) g_viewAreaNow = 0, g_viewAreaBefore = 0;
         g_backW = bd.texture.width, g_backH = bd.texture.height;
         const uint32_t views = g_mainViewsThisFrame.exchange(0);
         if (views == 0) ++g_fgNoMainView;
